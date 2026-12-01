@@ -630,6 +630,33 @@ class AudioPrefetcherTests(unittest.TestCase):
         self.assertFalse(prefetcher.status()["paused"])
         self.assertEqual(len(logs.output), 1)
 
+    def test_user_pause_during_edge_cooldown_survives_recovery(self):
+        checked = threading.Event()
+        recovered = threading.Event()
+        processed = threading.Event()
+
+        class RecoveringEngine(FakeEngine):
+            def prefetch_pause_seconds(self):
+                checked.set()
+                return 0 if recovered.is_set() else 60
+
+            def prefetch(self, text, config):
+                processed.set()
+                return True
+
+        prefetcher = AudioPrefetcher(RecoveringEngine())
+        prefetcher.PAUSE_POLL_SECONDS = 0.01
+        self.addCleanup(prefetcher.stop, 1)
+        prefetcher.start()
+        prefetcher.enqueue("held", {})
+        self.assertTrue(checked.wait(2))
+        prefetcher.pause()
+        recovered.set()
+        self.assertFalse(processed.wait(0.1))
+        self.assertEqual(prefetcher.status()["pending"], 1)
+        prefetcher.resume()
+        self.assertTrue(processed.wait(2))
+
     def test_stop_while_paused_returns_promptly(self):
         class PausedEngine(FakeEngine):
             def prefetch_pause_seconds(self):
@@ -668,7 +695,6 @@ class AudioPrefetcherTests(unittest.TestCase):
     def test_user_pause_holds_queue_and_resume_drains_it(self):
         engine = FakeEngine()
         prefetcher = AudioPrefetcher(engine)
-        prefetcher.USER_PAUSE_POLL_SECONDS = 0.01
         self.addCleanup(prefetcher.stop, 1)
         prefetcher.pause()
         self.assertTrue(prefetcher.is_paused())
@@ -707,7 +733,6 @@ class AudioPrefetcherTests(unittest.TestCase):
         # Quit-hang regression: a paused worker must never block close.
         engine = FakeEngine()
         prefetcher = AudioPrefetcher(engine)
-        prefetcher.USER_PAUSE_POLL_SECONDS = 5  # prove stop() wakes the wait
         prefetcher.pause()
         prefetcher.start()
         prefetcher.enqueue("held", {"speed": 1.5})
@@ -720,7 +745,6 @@ class AudioPrefetcherTests(unittest.TestCase):
     def test_restart_keeps_user_pause(self):
         engine = FakeEngine()
         prefetcher = AudioPrefetcher(engine)
-        prefetcher.USER_PAUSE_POLL_SECONDS = 0.01
         prefetcher.pause()
         prefetcher.start()
         self.assertTrue(prefetcher.stop(timeout=1))
@@ -820,6 +844,32 @@ class AudioPrefetcherTests(unittest.TestCase):
         self.assertEqual(prefetcher._workers, 1)
         prefetcher.set_workers(99)
         self.assertEqual(prefetcher._workers, AudioPrefetcher.MAX_WORKERS)
+
+    def test_repeated_stop_does_not_leave_a_sentinel_for_the_next_start(self):
+        taken = threading.Event()
+        release = threading.Event()
+        processed = threading.Event()
+
+        class HoldingQueue(_MODULE.queue.Queue):
+            def task_done(self):
+                taken.set()
+                release.wait(2)
+                super().task_done()
+
+        engine = FakeEngine()
+        prefetcher = AudioPrefetcher(engine)
+        prefetcher.set_idle_callback(processed.set)
+        prefetcher._queue = HoldingQueue()
+        self.addCleanup(prefetcher.stop, 1)
+        self.addCleanup(release.set)
+        prefetcher.start()
+        self.assertFalse(prefetcher.stop(timeout=0.05))
+        self.assertTrue(taken.wait(2))
+        engine.cancel_prefetch = release.set
+        self.assertTrue(prefetcher.stop(timeout=1))
+        self.assertTrue(prefetcher.start())
+        self.assertTrue(prefetcher.enqueue("next", {}))
+        self.assertTrue(processed.wait(2))
 
     def test_failure_uses_engine_reason_instead_of_generic_message(self):
         class ReasonEngine(FakeEngine):

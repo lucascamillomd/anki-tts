@@ -204,12 +204,16 @@ class AudioCacheStateTests(unittest.TestCase):
             self.assertEqual(entry["attempts"], 1)
             self.assertEqual(entry["next_retry_at"], 130)
             self.assertIsNone(state.entry("new"))
+            self.assertEqual(state.summary(), {"pending": 0, "failed": 1})
+            self.assertEqual(state.retry_failures_now(failed_since=150), 0)
 
     def test_pending_retry_of_failed_entry_persists_as_failed(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "state.json"
-            state = AudioCacheState(path, now=Clock(100))
+            clock = Clock(100)
+            state = AudioCacheState(path, now=clock)
             state.mark_failed("abc", "boom", "text")
+            clock.value = 200
             state.mark_pending("abc", "text")
 
             state.flush()
@@ -217,6 +221,7 @@ class AudioCacheStateTests(unittest.TestCase):
 
             self.assertEqual(reloaded.entry("abc")["status"], "failed")
             self.assertEqual(reloaded.entry("abc")["attempts"], 1)
+            self.assertEqual(reloaded.entry("abc")["updated_at"], 100)
 
     def test_meta_round_trips_through_flush(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -341,6 +346,21 @@ class AudioCacheStateTests(unittest.TestCase):
             state = AudioCacheState(path, now=Clock(100))
 
             self.assertTrue(state.can_retry("abc"))
+
+    def test_normalizes_invalid_numeric_fields_of_persisted_failure(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "state.json"
+            path.write_text(json.dumps({"entries": {"abc": {
+                "status": "failed", "text": "hello", "attempts": -50,
+                "next_retry_at": float("inf"),
+            }}}), encoding="utf-8")
+            state = AudioCacheState(path, now=Clock(100))
+            self.assertTrue(state.can_retry("abc"))
+            state.mark_pending("abc", "hello")
+            self.assertEqual(state.summary(), {"pending": 1, "failed": 0})
+            state.mark_failed("abc", "timeout")
+            self.assertEqual(state.entry("abc")["attempts"], 2)
+            self.assertEqual(state.summary(), {"pending": 0, "failed": 1})
 
     def test_each_save_uses_unique_temp_file_to_avoid_replace_races(self):
         with tempfile.TemporaryDirectory() as tmpdir:

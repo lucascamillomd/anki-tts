@@ -95,6 +95,41 @@ class MonitorSnapshot:
     recent_errors: Tuple[ErrorEntry, ...] = field(default_factory=tuple)
 
 
+class CardCoverage:
+    """Card counts updated from scans and shared-clip completions under the stats lock."""
+
+    def __init__(self):
+        self._speakable = set()
+        self._missing_by_card = {}
+        self._cards_by_missing_key = {}
+
+    @property
+    def total(self):
+        return len(self._speakable)
+
+    @property
+    def missing(self):
+        return len(self._missing_by_card)
+
+    def record_scan(self, checked_ids, speakable_ids, missing_by_card):
+        self._speakable.difference_update(checked_ids)
+        self._speakable.update(speakable_ids)
+        for card_id in checked_ids:
+            old_key = self._missing_by_card.pop(card_id, None)
+            if old_key is not None:
+                cards = self._cards_by_missing_key[old_key]
+                cards.remove(card_id)
+                if not cards:
+                    del self._cards_by_missing_key[old_key]
+        self._missing_by_card.update(missing_by_card)
+        for card_id, key in missing_by_card.items():
+            self._cards_by_missing_key.setdefault(key, set()).add(card_id)
+
+    def mark_cached(self, key):
+        for card_id in self._cards_by_missing_key.pop(key, ()):
+            del self._missing_by_card[card_id]
+
+
 class WarmStats:
     """Thread-safe counters shared by the worker, scan and UI.
 

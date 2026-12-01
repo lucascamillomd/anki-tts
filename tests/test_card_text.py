@@ -57,6 +57,10 @@ class CardTextTests(unittest.TestCase):
         self.assertEqual(html, "<div>rendered question</div>")
         self.assertEqual(card.render_reload_values, [True])
 
+    def test_empty_rendered_question_remains_silent(self):
+        card = FakeCard(rendered_question="", question_html="fallback question")
+        self.assertEqual(self.card_text.speakable_question_text(card), "")
+
     def test_rendered_question_html_prefers_empty_fallback_html(self):
         card = NoFallbackCallsCard()
 

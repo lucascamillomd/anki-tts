@@ -1,9 +1,11 @@
 import os
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from module_loader import load_addon_module
@@ -234,8 +236,41 @@ class AudioCacheTests(unittest.TestCase):
             (root / "b.mp3").write_bytes(_valid_audio_bytes())
             (root / "c.tmp").write_bytes(_valid_audio_bytes())
             (root / "d.mp3").mkdir()
+            (root / "truncated.mp3").write_bytes(b"x")
 
             self.assertEqual(cache.cached_keys(), {"a", "b"})
+
+    def test_initial_size_scan_and_simultaneous_store_are_both_counted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = AudioCache(tmpdir)
+            cache.path_for_key("old").write_bytes(_valid_audio_bytes())
+            tmp = cache.temp_path_for_key("new")
+            tmp.write_bytes(_valid_audio_bytes())
+            scanned = threading.Event()
+            release = threading.Event()
+            scan_entries = cache._scan_audio_entries
+
+            def paused_scan():
+                entries = list(scan_entries())
+                scanned.set()
+                self.assertTrue(release.wait(2))
+                return entries
+
+            cache._scan_audio_entries = paused_scan
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                scan = executor.submit(cache.total_bytes)
+                self.assertTrue(scanned.wait(2))
+                store = executor.submit(cache.store_from_temp, "new", tmp)
+                try:
+                    store.result(timeout=0.1)
+                except FutureTimeout:
+                    pass  # Store waits until the scan has published its total.
+                finally:
+                    release.set()
+                scan.result(timeout=2)
+                store.result(timeout=2)
+
+            self.assertEqual(cache.known_total_bytes(), MIN_AUDIO_BYTES * 2)
 
     def test_total_bytes_is_tracked_incrementally_on_store_and_remove(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -365,6 +400,16 @@ class AudioCacheTests(unittest.TestCase):
 
             self.assertIs(cache.generation_lock(key), cache.generation_lock(key))
             self.assertIsNot(cache.generation_lock(key), cache.generation_lock(other_key))
+
+    def test_generation_locks_do_not_accumulate_after_warming_a_deck(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = AudioCache(tmpdir)
+            held = cache.generation_lock("current")
+            for i in range(1000):
+                with cache.generation_lock(str(i)):
+                    pass
+            self.assertIs(held, cache.generation_lock("current"))
+            self.assertEqual(len(cache._generation_locks), 1)
 
 
 class ModuleLoaderTests(unittest.TestCase):

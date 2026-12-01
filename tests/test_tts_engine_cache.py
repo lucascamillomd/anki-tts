@@ -9,6 +9,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from module_loader import load_addon_module
@@ -355,6 +356,18 @@ class TTSEngineCacheTests(unittest.TestCase):
             # A single too-small clip must NOT disable Edge for the session.
             self.assertFalse(engine.edge_status()["open"])
 
+    def test_tiny_audio_with_cache_disabled_still_uses_system_voice(self):
+        engine = TTSEngine()
+        self.addCleanup(engine.shutdown)
+        engine._get_edge_tts = lambda: TinyEdgeTTS
+        engine._speak_system = Mock()
+        engine._play_file = Mock()
+        with self.assertLogs(_TTS_ENGINE_MODULE.log, level="WARNING"):
+            engine._speak("hi", {})
+        engine._speak_system.assert_called_once_with("hi", 1.5, None)
+        engine._play_file.assert_not_called()
+        self.assertEqual(engine.edge_status()["consecutive_failures"], 0)
+
     def test_single_edge_failure_falls_back_without_disabling_edge(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             cache = AudioCache(Path(tmpdir))
@@ -491,7 +504,7 @@ class TTSEngineCacheTests(unittest.TestCase):
             system_calls = []
 
             def failing_play(path, generation_id=None):
-                raise OSError("afplay missing")
+                raise OSError("playback interrupted")
 
             engine._get_edge_tts = lambda: FakeEdgeTTS
             engine._play_file = failing_play
@@ -505,6 +518,26 @@ class TTSEngineCacheTests(unittest.TestCase):
 
             self.assertEqual(system_calls, [])
             self.assertFalse(engine.edge_status()["open"])
+
+    def test_missing_player_uses_system_voice_for_new_and_cached_clips(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = TTSEngine(audio_cache=AudioCache(tmpdir))
+            self.addCleanup(engine.shutdown)
+            engine._get_edge_tts = lambda: FakeEdgeTTS
+            system_voice = Mock()
+            engine._speak_system = system_voice
+
+            with patch.object(_TTS_ENGINE_MODULE.platform, "system", return_value="Linux"), \
+                 patch.object(_TTS_ENGINE_MODULE.subprocess, "Popen", side_effect=FileNotFoundError), \
+                 self.assertLogs(_TTS_ENGINE_MODULE.log, level="WARNING"):
+                for fallback in (True, True, False):
+                    engine._speak("hello", {"fallback_to_system": fallback})
+
+            self.assertEqual(system_voice.call_count, 2)
+            system_voice.assert_called_with("hello", 1.5, None)
+            self.assertEqual(FakeEdgeTTS.saved_texts, ["hello"])
+            self.assertEqual(engine.live_stats()["hits"], 2)
+            self.assertEqual(engine.edge_status()["consecutive_failures"], 0)
 
     def test_generate_edge_cached_cleanup_oserror_preserves_original_error(self):
         class OSErrorTempPath:
@@ -1120,7 +1153,7 @@ class TTSEngineCacheTests(unittest.TestCase):
         processes = []
 
         class FakeProcess:
-            def __init__(self, cmd):
+            def __init__(self, cmd, stdin=None):
                 self.cmd = cmd
                 self.terminated = False
                 self.killed = False
@@ -1342,6 +1375,22 @@ class TTSEngineCacheTests(unittest.TestCase):
                 engine.live_stats(), {"hits": 1, "misses": 1, "fallbacks": {}}
             )
 
+    def test_windows_system_voice_receives_card_as_utf8_stdin(self):
+        engine = TTSEngine()
+        text = "L’élève lit “O'Brien”.\n" * 3000
+        with patch.object(_TTS_ENGINE_MODULE.platform, "system", return_value="Windows"), \
+             patch.object(_TTS_ENGINE_MODULE.subprocess, "Popen") as popen:
+            engine._speak_system(text, 1.0)
+
+        command = popen.call_args.args[0]
+        self.assertEqual(command[0], "powershell")
+        self.assertNotIn("élève", command[-1])
+        self.assertIn("ReadToEnd()", command[-1])
+        self.assertEqual(popen.call_args.kwargs["stdin"], _TTS_ENGINE_MODULE.subprocess.PIPE)
+        popen.return_value.communicate.assert_called_once_with(
+            input=text.encode("utf-8"), timeout=engine.PROCESS_TIMEOUT_SECONDS
+        )
+
     def test_run_process_kills_player_on_timeout_and_clears_process(self):
         engine = TTSEngine()
         engine.PROCESS_TIMEOUT_SECONDS = 0.01
@@ -1349,7 +1398,7 @@ class TTSEngineCacheTests(unittest.TestCase):
         processes = []
 
         class HangingProcess:
-            def __init__(self, cmd):
+            def __init__(self, cmd, stdin=None):
                 self.killed = False
                 processes.append(self)
 

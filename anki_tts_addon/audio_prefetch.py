@@ -10,7 +10,6 @@ log = logging.getLogger(__name__)
 class AudioPrefetcher:
     _SENTINEL = object()
     PAUSE_POLL_SECONDS = 0.5
-    USER_PAUSE_POLL_SECONDS = 0.25
     # Each request is ~1 s of network wait, not CPU, so a few concurrent
     # requests multiply throughput. Kept small: Microsoft may throttle.
     WORKERS = 1
@@ -33,10 +32,9 @@ class AudioPrefetcher:
         self._idle_notified = True
         # Threads holding the queue while Edge is unavailable.
         self._edge_waiters = 0
-        # User pause (monitor button). Set while running; cleared while paused.
+        # Wake suspended workers on resume or stop.
         self._user_paused = False
-        self._run_gate = threading.Event()
-        self._run_gate.set()
+        self._run_gate = threading.Condition(self._lock)
         # Thread ident -> (item preview, monotonic start) for active items.
         self._in_flight = {}
         self._succeeded = 0
@@ -68,12 +66,11 @@ class AudioPrefetcher:
         """Hold the queue after the current item; stop() still exits promptly."""
         with self._lock:
             self._user_paused = True
-            self._run_gate.clear()
 
     def resume(self):
         with self._lock:
             self._user_paused = False
-            self._run_gate.set()
+            self._run_gate.notify_all()
 
     def set_workers(self, count):
         """Number of concurrent requests; takes effect at the next start()."""
@@ -134,10 +131,6 @@ class AudioPrefetcher:
             self._accepting = True
             self._stop_requested = False
             self._stop_event.clear()
-            if self._user_paused:
-                self._run_gate.clear()
-            else:
-                self._run_gate.set()
             self._thread = threading.Thread(
                 target=self._run, daemon=True, name="anki-tts-prefetch"
             )
@@ -155,11 +148,12 @@ class AudioPrefetcher:
 
     def stop(self, timeout=None):
         with self._lock:
+            already_stopping = self._stop_requested
             self._stop_requested = True
             self._accepting = False
             self._stop_event.set()
             # Wake a user-paused worker so it can never block quit.
-            self._run_gate.set()
+            self._run_gate.notify_all()
             primary = self._thread
             threads = [t for t in self._threads_locked() if t.is_alive()]
             if not threads:
@@ -169,9 +163,10 @@ class AudioPrefetcher:
                 self._discard_pending_locked()
                 return True
 
-            self._discard_pending_locked()
-            for _ in threads:
-                self._queue.put(self._SENTINEL)
+            if not already_stopping:
+                self._discard_pending_locked()
+                for _ in threads:
+                    self._queue.put(self._SENTINEL)
 
         # Abort the in-flight network request so the worker exits promptly
         # instead of blocking the caller (often the Qt main thread).
@@ -224,26 +219,12 @@ class AudioPrefetcher:
                     if item is self._SENTINEL:
                         return
                     text, config = item
-                    self._wait_while_user_paused()
-                    self._wait_while_paused()
-                    with self._lock:
-                        if self._stop_requested or not self._accepting:
-                            self._queued_keys.discard(self._key(text, config))
-                            continue
-
                     self._process_if_accepting(text, config)
                 finally:
                     self._queue.task_done()
             except Exception:
                 # No single item may end the worker thread.
                 log.exception("Audio prefetch worker error")
-
-    def _wait_while_user_paused(self):
-        while not self._stop_event.is_set():
-            with self._lock:
-                if not self._user_paused:
-                    return
-            self._run_gate.wait(self.USER_PAUSE_POLL_SECONDS)
 
     def _wait_while_paused(self):
         """Hold the queue while the engine reports Edge as unavailable."""
@@ -278,11 +259,21 @@ class AudioPrefetcher:
 
     def _process_if_accepting(self, text, config):
         key = self._key(text, config)
-        with self._lock:
-            if self._stop_requested or not self._accepting:
-                self._queued_keys.discard(key)
-                return
-            self._active_count += 1
+        while True:
+            with self._run_gate:
+                self._run_gate.wait_for(
+                    lambda: not self._user_paused or self._stop_requested
+                )
+                if self._stop_requested:
+                    self._queued_keys.discard(key)
+                    return
+            self._wait_while_paused()
+            # A pause or stop can arrive during the Edge cooldown. Commit to
+            # the next request under the same lock used by pause() and stop().
+            with self._lock:
+                if not self._user_paused and not self._stop_requested:
+                    self._active_count += 1
+                    break
 
         try:
             self._process(text, config)
