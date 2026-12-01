@@ -22,7 +22,9 @@ import re
 from pathlib import Path
 from typing import Optional, Callable
 
-from .audio_cache import AudioCache, AudioTooSmallError, speech_cache_key
+from .audio_cache import (
+    AudioCache, AudioTooSmallError, generated_audio_size, speech_cache_key,
+)
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +67,10 @@ _NETWORK_ERRNOS = {
 
 class _SpeechCancelled(Exception):
     pass
+
+
+class _ProcessStartError(Exception):
+    """The player or system speech process failed before playing any audio."""
 
 
 def set_status_callback(cb: Optional[Callable[[str], None]]):
@@ -579,15 +585,17 @@ class TTSEngine:
         return generation_id is None or generation_id == self._generation_id
 
     def _register_process_if_current(
-        self, generation_id: Optional[int], cmd: list
+        self, generation_id: Optional[int], cmd: list, *, pipe_stdin: bool
     ):
         with self._generation_lock:
             if not self._is_generation_current_locked(generation_id):
                 raise _SpeechCancelled()
             try:
-                proc = subprocess.Popen(cmd)
-            except OSError:
-                return None
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE if pipe_stdin else None
+                )
+            except OSError as exc:
+                raise _ProcessStartError(f"Could not start {cmd[0]}: {exc}") from exc
             with self._lock:
                 self._process = proc
             return proc
@@ -713,8 +721,19 @@ class TTSEngine:
         self, text: str, config: dict, generation_id: Optional[int] = None
     ) -> None:
         speed = config.get("speed", 1.5)
-        fallback = config.get("fallback_to_system", True)
+        try:
+            if self._speak_edge(text, speed, generation_id):
+                return
+        except _ProcessStartError as exc:
+            log.warning("TTS player unavailable: %s", exc)
+            self._count_fallback("audio player unavailable")
 
+        if config.get("fallback_to_system", True):
+            self._speak_system(text, speed, generation_id)
+
+    def _speak_edge(
+        self, text: str, speed: float, generation_id: Optional[int]
+    ) -> bool:
         self._raise_if_cancelled(generation_id)
 
         cached = self._cached_path(text, speed)
@@ -722,8 +741,8 @@ class TTSEngine:
         if cached is not None:
             try:
                 self._play_cached_file(cached, generation_id)
-                return
-            except _SpeechCancelled:
+                return True
+            except (_SpeechCancelled, _ProcessStartError):
                 raise
             except Exception as e:
                 log.warning("Cached TTS playback failed, regenerating: %s", e)
@@ -799,11 +818,8 @@ class TTSEngine:
                     finally:
                         if generated is not None:
                             self._cleanup_cache()
-                    return
-
-        # Tier 2: System TTS
-        if fallback:
-            self._speak_system(text, speed, generation_id)
+                    return True
+        return False
 
     def _play_generated(self, cached, uncached, generation_id) -> None:
         try:
@@ -812,7 +828,7 @@ class TTSEngine:
                 self._play_file(str(uncached), generation_id)
             elif cached is not None:
                 self._play_cached_file(cached, generation_id)
-        except _SpeechCancelled:
+        except (_SpeechCancelled, _ProcessStartError):
             raise
         except Exception as e:
             log.warning("TTS playback failed: %s", e)
@@ -930,6 +946,7 @@ class TTSEngine:
         try:
             self._raise_if_cancelled(generation_id)
             self._save_edge_audio(text, speed, edge_tts, tmp)
+            generated_audio_size(tmp)
             return tmp
         except Exception:
             try:
@@ -1057,6 +1074,7 @@ class TTSEngine:
     ) -> None:
         """Use the OS built-in TTS as a last resort."""
         system = platform.system()
+        input_bytes = None
 
         if system == "Darwin":
             rate = str(int(200 * speed))
@@ -1066,18 +1084,22 @@ class TTSEngine:
             cmd = ["espeak", "-s", rate, text]
         elif system == "Windows":
             sapi_rate = int((speed - 1.0) * 5)
-            escaped = text.replace("'", "''")
             ps = (
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8;"
                 "Add-Type -AssemblyName System.Speech;"
                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
                 f"$s.Rate = {sapi_rate};"
-                f"$s.Speak('{escaped}');"
+                "$s.Speak([Console]::In.ReadToEnd());"
             )
-            cmd = ["powershell", "-Command", ps]
+            cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps]
+            input_bytes = text.encode("utf-8")
         else:
             return
 
-        self._run_process(cmd, generation_id)
+        try:
+            self._run_process(cmd, generation_id, input_bytes=input_bytes)
+        except _ProcessStartError as exc:
+            log.warning("System TTS unavailable: %s", exc)
 
     def _play_file(
         self, path: str, generation_id: Optional[int] = None
@@ -1099,15 +1121,18 @@ class TTSEngine:
         self._run_process(cmd, generation_id)
 
     def _run_process(
-        self, cmd: list, generation_id: Optional[int] = None
+        self, cmd: list, generation_id: Optional[int] = None, *,
+        input_bytes: Optional[bytes] = None,
     ) -> None:
         """Spawn a subprocess, wait for it, and clean up safely."""
-        proc = self._register_process_if_current(generation_id, cmd)
-        if proc is None:
-            return
-
+        proc = self._register_process_if_current(
+            generation_id, cmd, pipe_stdin=input_bytes is not None
+        )
         try:
-            proc.wait(timeout=self.PROCESS_TIMEOUT_SECONDS)
+            if input_bytes is None:
+                proc.wait(timeout=self.PROCESS_TIMEOUT_SECONDS)
+            else:
+                proc.communicate(input=input_bytes, timeout=self.PROCESS_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             log.warning("TTS audio process timed out; stopping it")
             try:

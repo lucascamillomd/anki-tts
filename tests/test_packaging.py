@@ -1,7 +1,12 @@
 import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parent.parent
 ADDON_DIR = ROOT / "anki_tts_addon"
@@ -51,6 +56,45 @@ class EdgeTtsFloorTests(unittest.TestCase):
         floor = ".".join(engine.groups())
         self.assertEqual(build.group(1), floor)
         self.assertEqual(pyproject.group(1), floor)
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("zip"), "build needs bash and zip")
+class PackageBuildTests(unittest.TestCase):
+    def test_build_excludes_user_data_and_preserves_package_on_failed_retarget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "build_addon.sh"
+            shutil.copyfile(ROOT / script.name, script)
+            addon = root / ADDON_DIR.name
+            data = addon / "user_files"
+            data.mkdir(parents=True)
+            (data / "README.txt").write_text("Keep local data here.")
+            (data / "personal-notes.txt").write_text("Local only")
+            vendor = addon / "vendor"
+            edge = vendor / "edge_tts"
+            edge.mkdir(parents=True)
+            (edge / "__init__.py").touch()
+            (edge / "version.py").write_text('__version__ = "7.3.1"\n')
+            target_file = vendor / ".anki-tts-target"
+            target_file.write_text("3.13 macosx_11_0_arm64\n")
+            env = dict(os.environ, ANKI_PY_VERSION="3.13",
+                       ANKI_PY_PLATFORM="macosx_11_0_arm64", REFRESH_VENDOR="",
+                       EDGE_TTS_MIN_VERSION="7.3.1", PIP_NO_INDEX="1", PIP_FIND_LINKS="")
+            build = ["bash", str(script)]
+            built = subprocess.run(build, env=env, capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            archive = root / "anki_tts.ankiaddon"
+            with ZipFile(archive) as package:
+                self.assertIn("user_files/README.txt", package.namelist())
+                self.assertNotIn("user_files/personal-notes.txt", package.namelist())
+                self.assertNotIn("vendor/.anki-tts-target", package.namelist())
+            previous = archive.read_bytes()
+            env["ANKI_PY_PLATFORM"] = "win_amd64"
+            failed = subprocess.run(build, env=env, capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("Vendoring", failed.stdout)
+            self.assertEqual(archive.read_bytes(), previous)
+            self.assertEqual(target_file.read_text().strip(), "3.13 macosx_11_0_arm64")
 
 
 if __name__ == "__main__":

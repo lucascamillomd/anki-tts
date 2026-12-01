@@ -5,6 +5,7 @@ import stat
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 
 
@@ -18,6 +19,16 @@ class AudioTooSmallError(ValueError):
     This is a soft, content-level failure (a truncated/near-empty clip), not a
     sign that the TTS backend itself is unavailable.
     """
+
+
+def generated_audio_size(path):
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError as exc:
+        raise ValueError("Audio temp file is missing") from exc
+    if size < MIN_AUDIO_BYTES:
+        raise AudioTooSmallError(f"Audio temp file is too small: {size} bytes")
+    return size
 
 
 def speech_cache_key(text, voice, speed, version=CACHE_FORMAT_VERSION):
@@ -40,7 +51,9 @@ class AudioCache:
     def __init__(self, root):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
-        self._generation_locks = {}
+        # Active generators and waiters own their locks. Once they finish,
+        # a full-deck warm-up doesn't need to retain one lock per clip.
+        self._generation_locks = weakref.WeakValueDictionary()
         self._generation_locks_lock = threading.Lock()
         # Total bytes of cached mp3s, tracked incrementally so the live path
         # never has to scan the directory. None until first computed.
@@ -82,72 +95,73 @@ class AudioCache:
     def store_from_temp(self, key, tmp_path):
         tmp_path = Path(tmp_path)
         try:
-            size = tmp_path.stat().st_size
-        except FileNotFoundError:
+            size = generated_audio_size(tmp_path)
+        except AudioTooSmallError:
             self._remove_path(tmp_path)
-            raise ValueError("Audio temp file is missing")
-
-        if size < MIN_AUDIO_BYTES:
-            self._remove_path(tmp_path)
-            raise AudioTooSmallError(
-                f"Audio temp file is too small: {size} bytes"
-            )
+            raise
 
         final_path = self.path_for_key(key)
-        try:
-            replaced_size = final_path.stat().st_size
-        except OSError:
-            replaced_size = 0
-        os.replace(tmp_path, final_path)
-        self._adjust_total_bytes(size - replaced_size)
+        with self._size_lock:
+            try:
+                replaced_size = final_path.stat().st_size
+            except FileNotFoundError:
+                replaced_size = 0
+            os.replace(tmp_path, final_path)
+            if self._total_bytes is not None:
+                self._total_bytes += size - replaced_size
         return final_path
 
     def remove(self, key):
         path = self.path_for_key(key)
-        try:
-            size = path.stat().st_size
-        except OSError:
-            return
-        self._remove_path(path)
-        self._adjust_total_bytes(-size)
+        with self._size_lock:
+            try:
+                size = path.stat().st_size
+                path.unlink()
+            except FileNotFoundError:
+                return
+            if self._total_bytes is not None:
+                self._total_bytes = max(0, self._total_bytes - size)
 
     def cached_keys(self):
-        """Set of keys with a cached mp3, from a single directory scan."""
+        """Set of keys with usable cached audio, from a single directory scan."""
         keys = set()
         for entry in self._scan_audio_entries():
-            keys.add(entry.name[:-len(".mp3")])
+            try:
+                if entry.stat().st_size >= MIN_AUDIO_BYTES:
+                    keys.add(entry.name[:-len(".mp3")])
+            except FileNotFoundError:
+                continue
         return keys
 
     def total_bytes(self):
         with self._size_lock:
-            if self._total_bytes is not None:
-                return self._total_bytes
-        total = 0
-        for entry in self._scan_audio_entries():
-            try:
-                total += entry.stat().st_size
-            except OSError:
-                continue
-        with self._size_lock:
-            self._total_bytes = total
-            return total
+            if self._total_bytes is None:
+                total = 0
+                for entry in self._scan_audio_entries():
+                    try:
+                        total += entry.stat().st_size
+                    except OSError:
+                        continue
+                self._total_bytes = total
+            return self._total_bytes
 
     def known_total_bytes(self):
         """Tracked total without touching the disk; None until computed."""
-        with self._size_lock:
-            return self._total_bytes
+        # The UI only needs the last published snapshot. Taking _size_lock
+        # here could make a monitor refresh wait for an entire eviction.
+        return self._total_bytes
 
     def remove_all_audio_files(self):
         """Unlink every cached mp3 (slow on big caches: run off the UI thread)."""
         removed = 0
-        for entry in self._scan_audio_entries():
-            try:
-                os.unlink(entry.path)
-            except OSError:
-                continue
-            removed += 1
         with self._size_lock:
             self._total_bytes = None
+            for entry in self._scan_audio_entries():
+                try:
+                    os.unlink(entry.path)
+                except OSError:
+                    continue
+                removed += 1
         return removed
 
     def invalidate_size(self):
@@ -161,7 +175,8 @@ class AudioCache:
         the cache under the limit. The total is re-checked under the lock in
         case a cleanup finished between the first check and acquiring it.
         """
-        if self.total_bytes() <= max_bytes:
+        known = self.known_total_bytes()
+        if known is not None and known <= max_bytes:
             return 0
         if not self._cleanup_lock.acquire(blocking=False):
             return 0
@@ -203,11 +218,11 @@ class AudioCache:
         return removed
 
     def cleanup(self, max_bytes):
-        """Evict the oldest clips until the cache is at most max_bytes.
+        """Evict the oldest clips until the cache is at most max_bytes."""
+        with self._size_lock:
+            return self._cleanup_locked(max_bytes)
 
-        Not serialized itself: concurrent callers go through
-        cleanup_if_needed, which allows one eviction at a time.
-        """
+    def _cleanup_locked(self, max_bytes):
         entries = []
         total_bytes = 0
         for entry in self._scan_audio_entries():
@@ -219,7 +234,8 @@ class AudioCache:
             total_bytes += st.st_size
 
         removed = 0
-        for _, path, size in sorted(entries):
+        entries.sort()
+        for _, path, size in entries:
             if total_bytes <= max_bytes:
                 break
             try:
@@ -227,29 +243,24 @@ class AudioCache:
             except FileNotFoundError:
                 # Already gone (e.g. remove()): it no longer counts either.
                 total_bytes -= size
+            except OSError:
+                # For example, Windows may refuse to unlink an open clip.
+                continue
             else:
                 total_bytes -= size
                 removed += 1
 
-        with self._size_lock:
-            self._total_bytes = total_bytes
+        self._total_bytes = total_bytes
         return removed
-
-    def _adjust_total_bytes(self, delta):
-        with self._size_lock:
-            if self._total_bytes is not None:
-                self._total_bytes = max(0, self._total_bytes + delta)
 
     def _scan_audio_entries(self):
         try:
             with os.scandir(self.root) as it:
-                entries = [
-                    entry for entry in it
-                    if entry.name.endswith(".mp3") and entry.is_file()
-                ]
+                for entry in it:
+                    if entry.name.endswith(".mp3") and entry.is_file():
+                        yield entry
         except FileNotFoundError:
-            return []
-        return entries
+            return
 
     @staticmethod
     def _remove_path(path):

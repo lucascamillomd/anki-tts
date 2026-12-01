@@ -342,7 +342,7 @@ class ReviewerHookTests(unittest.TestCase):
             self.hooks.background_calls[0]["kwargs"], {"uses_collection": False}
         )
 
-        with self.assertLogs(self.addon.log, level="WARNING"):
+        with self.assertNoLogs(self.addon.log, level="WARNING"):
             self._run_all_timers()
 
         self.assertEqual(
@@ -610,6 +610,22 @@ class ReviewerHookTests(unittest.TestCase):
         self.assertEqual(prefetcher.stop_timeouts, [0.05])
         self.assertIs(self.addon._prefetcher, prefetcher)
 
+    def test_timed_stop_releases_discarded_keys_and_accepts_late_result(self):
+        self.addon._prefetcher = _FakePrefetcher(stop_result=False)
+        state = self.addon.audio_cache_state()
+        active_key = self.addon._cache_key_for_text("active", _DEFAULT_CONFIG)
+        state.mark_failed(active_key, "timeout", "active")
+        state.mark_pending(active_key, "active")
+        state.mark_pending("discarded", "queued text")
+
+        self.assertFalse(self.addon._stop_prefetcher(timeout=0.05))
+        self.assertTrue(state.mark_pending("discarded", "queued text"))
+        self.addon._on_audio_prefetch_result(
+            "active", _DEFAULT_CONFIG, False, "network failure"
+        )
+        self.assertEqual(state.entry(active_key)["attempts"], 2)
+        self.assertEqual(state.summary(), {"pending": 1, "failed": 1})
+
     def test_cache_disabled_constructs_engine_without_audio_cache(self):
         self.set_config(cache_enabled=False)
 
@@ -719,6 +735,7 @@ class ReviewerHookTests(unittest.TestCase):
         text = self.addon._warm_question_text(card)
 
         self.assertEqual(text, "captured reviewer text")
+        self.assertEqual(card.render_reload_values, [])
 
     def test_warm_question_text_falls_back_to_render_output(self):
         card = _FakeDueCard(8, rendered_question="render output text")
@@ -1351,6 +1368,49 @@ class ReviewerHookTests(unittest.TestCase):
             "Audio cache incomplete: 1/2 cards cached; 1 missing; worker idle",
         )
 
+    def test_shared_clip_and_card_edit_update_coverage_per_card(self):
+        cards = {idx: _FakeDueCard(idx, "shared") for idx in (1, 2)}
+        _, _, collection, worker = self._warm_with_cache(Path(self._user_files.name), cards)
+        self.addon.warm_all_audio_cache()
+        self._run_all_timers()
+        def coverage():
+            return self.addon.audio_cache_status_snapshot()["cache"]
+        self.assertEqual(coverage()["cached"], 0)
+        self.assertEqual(len(worker.enqueued), 1)
+
+        collection.cards[2].rendered_question = "edited"
+        collection.changed_ids = [2]
+        self.addon.on_sync_did_finish()
+        self._run_all_timers()
+        worker.result_callback("shared", _DEFAULT_CONFIG, True, None)
+        self.assertEqual(coverage()["cached"], 1)
+        worker.result_callback("edited", _DEFAULT_CONFIG, True, None)
+        self.assertEqual(coverage()["cached"], 2)
+
+    def test_shared_clip_completion_counts_every_matching_card(self):
+        cards = {idx: _FakeDueCard(idx, "shared") for idx in (1, 2)}
+        _, _, _, worker = self._warm_with_cache(Path(self._user_files.name), cards)
+        self.addon.warm_all_audio_cache()
+        self._run_all_timers()
+        worker.result_callback("shared", _DEFAULT_CONFIG, True, None)
+        self.assertEqual(self.addon.audio_cache_status_snapshot()["cache"]["cached"], 2)
+
+    def test_incremental_scan_does_not_walk_cache_directory(self):
+        from unittest.mock import patch
+
+        cache, _, collection, _ = self._warm_with_cache(
+            Path(self._user_files.name), {1: _FakeDueCard(1, "cached")}
+        )
+        self._write_cached_audio(cache, "cached")
+        self.addon.warm_all_audio_cache()
+        self._run_all_timers()
+        with patch.object(cache, "cached_keys", wraps=cache.cached_keys) as walk:
+            for changed_ids in ([], [1]):
+                collection.changed_ids = changed_ids
+                self.addon.on_sync_did_finish()
+                self._run_all_timers()
+            walk.assert_not_called()
+
     def test_audio_cache_status_uses_persisted_counts_after_restart(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             state = self._new_cache_state(Path(temp_dir) / "state.json")
@@ -1824,7 +1884,7 @@ class ReviewerHookTests(unittest.TestCase):
         self.assertIsNone(self.addon._shutdown_timings)
 
     def test_card_id_backlog_round_trips(self):
-        ids = [1650643472207, 1650643472208, 1700000000000, 5]
+        ids = [1650643472207, 1650643472208, 1700000000000, 5, -7, 0]
         encoded = self.addon._encode_card_ids(ids)
         self.assertEqual(self.addon._decode_card_ids(encoded), sorted(ids))
         self.assertEqual(self.addon._decode_card_ids(""), [])

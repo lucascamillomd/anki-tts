@@ -24,6 +24,38 @@ EXAMPLE_RAW_CLOZE = (
 
 
 class ExtractSpeakableTextTests(unittest.TestCase):
+    def test_placeholder_outside_cloze_cannot_expose_hidden_answer(self):
+        for unrelated in (
+            "Example [...] ",
+            '<span data-note="[...]"></span>',
+            "<SCRIPT>var placeholder = '[...]'</SCRIPT>",
+            "<!-- [...] -->",
+        ):
+            with self.subTest(unrelated=unrelated):
+                text = extract_speakable_text(
+                    unrelated + "<span title='x > y' class=cloze>secret</span>"
+                )
+                self.assertNotIn("secret", text)
+                self.assertTrue(text.endswith("bla bla bla"))
+
+    def test_nested_raw_cloze_masks_entire_answer_and_discards_hints(self):
+        card = "From {{c1::outer {{c2::inner::second hint}} tail::first hint}}."
+        self.assertEqual(extract_speakable_text(card, active_ord=0), "From bla bla bla.")
+        self.assertEqual(extract_speakable_text(card, active_ord=1), "From outer bla bla bla tail.")
+        self.assertEqual(extract_speakable_text(card, strip_question=True), "From outer inner tail.")
+
+    def test_answer_separator_and_nested_text_div_use_html_attributes(self):
+        card = (
+            "<div id=text>Question</div><HR class=divider id='ANSWER'>"
+            "Sidebar <DIV id='text'>Answer<div>with</div>multiple<br>lines</DIV>"
+            "<div>Footer</div>"
+        )
+        self.assertEqual(extract_speakable_text(card, strip_question=True),
+                         "Answer with multiple lines")
+
+    def test_character_limit_includes_ellipsis_for_unbroken_text(self):
+        self.assertEqual(extract_speakable_text("x" * 510), "x" * 497 + "...")
+
     def test_escaped_html_in_cloze_attribute_does_not_leak_answer(self):
         # Anki stores the hidden answer HTML-escaped in data-cloze; decoding
         # entities before stripping tags used to break the tag and speak it.

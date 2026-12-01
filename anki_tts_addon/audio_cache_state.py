@@ -18,7 +18,7 @@ MAX_TEXT_CHARS = 1000
 def _as_int(value, default=0):
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -27,7 +27,7 @@ def _as_optional_int(value):
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -54,6 +54,7 @@ class AudioCacheState:
         self._last_flush = None
         self._meta = {}
         self._entries = self._load()
+        self._pending_count = 0
         self._remove_stale_temp_files()
 
     def entry(self, key):
@@ -69,9 +70,13 @@ class AudioCacheState:
             previous = self._entries.get(key)
             if previous is not None and previous.get("status") == "pending":
                 return False
-            entry = self._base_entry(key, preview)
-            entry["status"] = "pending"
-            self._entries[key] = entry
+            # Keep the original failure timestamp when a retry is queued.
+            # A cancellation or flush must preserve when the request failed.
+            if previous is None:
+                self._entries[key] = self._base_entry(key, preview)
+            else:
+                previous["status"] = "pending"
+            self._pending_count += 1
             # Pending is memory-only; the persisted form of a retried failed
             # entry is unchanged, so this never dirties the state file.
             return True
@@ -94,6 +99,8 @@ class AudioCacheState:
             previous = self._entries.pop(key, None)
             if previous is None:
                 return False
+            if previous.get("status") == "pending":
+                self._pending_count -= 1
             if _as_int(previous.get("attempts"), 0) > 0:
                 self._dirty = True
             return True
@@ -111,6 +118,8 @@ class AudioCacheState:
             entry["last_error"] = str(error)[:240]
             entry["next_retry_at"] = self._timestamp() + delay
             self._entries[key] = entry
+            if previous.get("status") == "pending":
+                self._pending_count -= 1
             self._dirty = True
 
     def can_retry(self, key):
@@ -170,12 +179,10 @@ class AudioCacheState:
 
     def summary(self):
         with self._lock:
-            counts = {"pending": 0, "failed": 0}
-            for entry in self._entries.values():
-                status = entry.get("status")
-                if status in counts:
-                    counts[status] += 1
-            return counts
+            return {
+                "pending": self._pending_count,
+                "failed": len(self._entries) - self._pending_count,
+            }
 
     def get_meta(self, name, default=None):
         with self._lock:
@@ -191,6 +198,7 @@ class AudioCacheState:
     def clear(self):
         with self._lock:
             self._entries = {}
+            self._pending_count = 0
             self._meta = {}
             self._dirty = True
         self.flush()
@@ -235,6 +243,7 @@ class AudioCacheState:
         entry = self._entries.get(key)
         if entry is None or entry.get("status") != "pending":
             return
+        self._pending_count -= 1
         if _as_int(entry.get("attempts"), 0) > 0:
             entry["status"] = "failed"
         else:
@@ -315,7 +324,7 @@ class AudioCacheState:
     def _normalize_entry(entry):
         """Coerce numeric fields so a corrupt/foreign file can't crash later."""
         normalized = dict(entry)
-        normalized["attempts"] = _as_int(entry.get("attempts"), 0)
+        normalized["attempts"] = max(1, _as_int(entry.get("attempts"), 1))
         normalized["next_retry_at"] = _as_optional_int(entry.get("next_retry_at"))
         return normalized
 

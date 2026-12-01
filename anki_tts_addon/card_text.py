@@ -14,7 +14,7 @@ def rendered_question_html(card, fallback_html: Optional[str] = None) -> str:
     try:
         output = card.render_output(reload=True)
         rendered = getattr(output, "question_text", None)
-        if rendered:
+        if rendered is not None:
             return rendered
     except Exception as e:
         log.warning("Card render_output() failed during TTS text extraction: %s", e)

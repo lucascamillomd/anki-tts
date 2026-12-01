@@ -37,11 +37,10 @@ from .audio_cache import AudioCache, CACHE_FORMAT_VERSION, speech_cache_key
 from .audio_cache_state import AudioCacheState
 from .audio_prefetch import AudioPrefetcher
 from .card_text import (
-    rendered_question_html,
     speakable_answer_text,
     speakable_question_text,
 )
-from .monitor_model import WarmStats, build_snapshot
+from .monitor_model import CardCoverage, WarmStats, build_snapshot
 from .tts_engine import (
     TTSEngine,
     bundled_edge_tts_version,
@@ -92,7 +91,7 @@ ALL_CARDS_SEARCH = ""
 DUE_CARDS_SEARCH = "is:due"
 # Bump when question-text extraction changes so the next warm-up rescans
 # every card instead of trusting the incremental watermark.
-WARM_TEXT_VERSION = 3
+WARM_TEXT_VERSION = 4
 # Backlog cards (audio still missing at the last scan) rendered per scan. The
 # worker makes ~1 clip/s per request slot, so larger slices would only
 # re-render cards that can't be generated before the next scan anyway. The
@@ -232,14 +231,15 @@ def _stop_prefetcher(timeout=None) -> bool:
     if _prefetcher is None:
         return True
 
-    if not _prefetcher.stop(timeout=timeout):
-        return False
-
-    _prefetcher = None
-    # The stopped worker discarded its queue: nothing is pending any more.
+    stopped = _prefetcher.stop(timeout=timeout)
+    # stop() discards queued work before joining the workers. Even after a
+    # timeout, a later scan must be able to queue those keys again. Any
+    # in-flight result still records its own success or failure.
     if _audio_cache_state is not None:
         _audio_cache_state.clear_pending()
-    return True
+    if stopped:
+        _prefetcher = None
+    return stopped
 
 
 def _drain_audio_generation(timeout: float) -> bool:
@@ -518,8 +518,7 @@ _quit_hook_registered = False
 # Live counters for status/monitor UIs; guarded by _stats_lock.
 _stats_lock = threading.Lock()
 _scan_stats = {
-    "total": None,
-    "missing": None,
+    "coverage": None,
     "scanned_at": None,
     "last_scan": None,
 }
@@ -540,8 +539,7 @@ def _warm_question_text(card) -> str:
     instead of being stored under a divergent key; otherwise it falls back to
     ``render_output`` (the closest predictor of the live text).
     """
-    rendered = rendered_question_html(card)
-    html = get_review_html(card, REVIEW_QUESTION_CONTEXT, rendered)
+    html = get_review_html(card, REVIEW_QUESTION_CONTEXT, None)
     return speakable_question_text(card, html)
 
 
@@ -584,6 +582,8 @@ def _to_base36(number: int) -> str:
     digits = "0123456789abcdefghijklmnopqrstuvwxyz"
     if number == 0:
         return "0"
+    if number < 0:
+        return "-" + _to_base36(-number)
     out = []
     while number:
         number, rem = divmod(number, 36)
@@ -715,13 +715,12 @@ def _new_scan_result(full: bool) -> dict:
     return {
         "full": full,
         "cards": 0,
-        "total": 0,
-        "cached": 0,
+        "speakable_ids": set(),
+        "missing_by_card": {},
         "missing": {},
         "errors": 0,
         "aborted": False,
         "watermark": None,
-        "missing_card_ids": [],
         "backlog_more": False,
     }
 
@@ -737,7 +736,8 @@ def _scan_begin(col, since, conf, cache, cancel_event) -> dict:
         "backlog_more": False,
         "card_ids": [],
         "next": 0,
-        "cached_keys": set(),
+        "cache": cache,
+        "cached_keys": None,
         "done": False,
         "result": _new_scan_result(since is None),
     }
@@ -767,7 +767,9 @@ def _scan_begin(col, since, conf, cache, cancel_event) -> dict:
         ]
     result["cards"] = len(scan["card_ids"])
     _warm_stats.scan_progress(0, len(scan["card_ids"]))
-    scan["cached_keys"] = cache.cached_keys()
+    # Incremental scans usually visit few cards, even with a large cache.
+    if result["full"] and scan["card_ids"]:
+        scan["cached_keys"] = cache.cached_keys()
     return scan
 
 
@@ -802,18 +804,20 @@ def _scan_step(col, scan, conf, cancel_event) -> dict:
             text = None
         if text:
             key = _cache_key_for_text(text, conf)
-            result["total"] += 1
-            if key in cached_keys:
-                result["cached"] += 1
-            else:
+            result["speakable_ids"].add(card_id)
+            cached = (
+                key in cached_keys if cached_keys is not None else scan["cache"].has(key)
+            )
+            if not cached:
                 result["missing"].setdefault(key, text)
-                result["missing_card_ids"].append(card_id)
+                result["missing_by_card"][card_id] = key
         if time.monotonic() >= deadline:
             break
     scan["next"] = index
     _warm_stats.scan_progress(index)
     if not result["aborted"] and index >= len(card_ids):
         scan["done"] = True
+        result["checked_ids"] = card_ids
         result["backlog_more"] = scan["backlog_more"]
         if scan["max_usn"] is not None:
             result["watermark"] = {
@@ -821,7 +825,7 @@ def _scan_step(col, scan, conf, cancel_event) -> dict:
                 "usn": scan["max_usn"],
                 "notetypes": scan["notetype_hashes"],
                 "backlog": _encode_card_ids(
-                    result["missing_card_ids"] + scan["backlog_rest"]
+                    list(result["missing_by_card"]) + scan["backlog_rest"]
                 ),
                 "backlog_cursor": scan["backlog_cursor"],
                 "signature": _scan_signature(conf),
@@ -1025,7 +1029,7 @@ def _on_warm_scan_done(job: dict, result: dict) -> None:
         # Record coverage before enqueueing so results that arrive while we
         # are still queueing update the new counters, not stale ones.
         _record_scan_stats(result)
-        items = dict(result["missing"])
+        items = result["missing"]
         if result.get("full"):
             # A full scan saw every card: failures it didn't re-find are for
             # text no card has any more (older extraction, edited cards).
@@ -1181,28 +1185,25 @@ def on_sync_did_finish():
 
 def _record_scan_stats(result: dict) -> None:
     now = int(time.time())
-    missing_keys = set(result["missing"])
     with _stats_lock:
         if result["full"]:
-            _scan_stats["total"] = result["total"]
-            _scan_stats["missing"] = missing_keys
+            _scan_stats["coverage"] = CardCoverage()
             _scan_stats["scanned_at"] = now
-        elif _scan_stats["missing"] is not None:
-            _scan_stats["missing"].update(missing_keys)
+        coverage = _scan_stats["coverage"]
+        if coverage is not None:
+            coverage.record_scan(
+                result["checked_ids"], result["speakable_ids"], result["missing_by_card"]
+            )
         _scan_stats["last_scan"] = {
             "kind": "full" if result["full"] else "incremental",
             "at": now,
             "cards": result["cards"],
-            "speakable": result["total"],
-            "missing": len(missing_keys),
+            "speakable": len(result["speakable_ids"]),
+            "missing": len(result["missing_by_card"]),
             "errors": result["errors"],
         }
-        total = _scan_stats["total"]
-        missing_count = (
-            len(_scan_stats["missing"])
-            if _scan_stats["missing"] is not None
-            else None
-        )
+        total = coverage.total if coverage is not None else None
+        missing_count = coverage.missing if coverage is not None else None
     if result["full"] and missing_count is not None:
         audio_cache_state().set_meta(
             "scan_stats",
@@ -1229,8 +1230,8 @@ def _on_audio_prefetch_result(text, config, ok, error_message) -> None:
     if ok:
         state.mark_succeeded(key, text)
         with _stats_lock:
-            if _scan_stats["missing"] is not None:
-                _scan_stats["missing"].discard(key)
+            if _scan_stats["coverage"] is not None:
+                _scan_stats["coverage"].mark_cached(key)
     else:
         state.mark_failed(key, error_message or "prefetch failed", text)
     state.flush_if_due()
@@ -1312,9 +1313,9 @@ def _worker_status_label(worker_status: Optional[dict] = None) -> str:
 def audio_cache_status_snapshot() -> dict:
     """Thread-safe O(1) snapshot of warm-up/cache/worker status."""
     with _stats_lock:
-        total = _scan_stats["total"]
-        missing = _scan_stats["missing"]
-        missing_count = len(missing) if missing is not None else None
+        coverage = _scan_stats["coverage"]
+        total = coverage.total if coverage is not None else None
+        missing_count = coverage.missing if coverage is not None else None
         scanned_at = _scan_stats["scanned_at"]
         last_scan = dict(_scan_stats["last_scan"] or {})
     stale = False
@@ -1414,7 +1415,7 @@ def show_audio_cache_status():
 def _reset_scan_stats() -> None:
     with _stats_lock:
         _scan_stats.update(
-            total=None, missing=None, scanned_at=None, last_scan=None
+            coverage=None, scanned_at=None, last_scan=None
         )
 
 
