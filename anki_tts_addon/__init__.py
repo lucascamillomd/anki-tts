@@ -67,7 +67,9 @@ def get_config() -> dict:
 
 
 def save_config(conf: dict):
+    previous = get_config()
     mw.addonManager.writeConfig(__name__, conf)
+    _sync_prefetcher_with_config(conf, previous)
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +111,8 @@ EDGE_RECOVERY_MIN_OUTAGE_SECONDS = 600
 SCAN_CHUNK_CARDS = 200
 SCAN_CHUNK_MAX_SECONDS = 0.1
 SCAN_CHUNK_GAP_MS = 50
-SCAN_CHECK_EVERY_ITEMS = 500
+DIRECT_CACHE_LOOKUP_LIMIT = 200
+QUEUE_BATCH_SIZE = 500
 
 _engine: Optional[TTSEngine] = None
 _engine_cache_enabled: Optional[bool] = None
@@ -268,15 +271,24 @@ def prefetcher() -> AudioPrefetcher:
     return _prefetcher
 
 
-def _sync_prefetcher_with_config(conf: dict) -> bool:
+def _sync_prefetcher_with_config(conf: dict, previous: Optional[dict] = None) -> bool:
     _update_monitor_config(conf)
-    if _prefetch_enabled(conf):
-        return prefetcher().start() is not False
+    if not _prefetch_enabled(conf):
+        _discard_warm_requests()
+        if _engine is not None:
+            _engine.stop()
+        return _stop_prefetcher(timeout=PREFETCH_STOP_TIMEOUT_SECONDS)
 
-    _cancel_running_warm_job()
-    if _engine is not None:
-        _engine.stop()
-    return _stop_prefetcher(timeout=PREFETCH_STOP_TIMEOUT_SECONDS)
+    if previous is not None:
+        changed = _scan_signature(previous) != _scan_signature(conf)
+        if changed:
+            # A queued item carries a copy of its original speed. A fresh
+            # scan alone would leave all those old downloads ahead of it.
+            _discard_warm_requests()
+            _stop_prefetcher(timeout=PREFETCH_STOP_TIMEOUT_SECONDS)
+        if changed or not _prefetch_enabled(previous):
+            _schedule_auto_warm_all_audio_cache(AUTO_WARM_SYNC_DELAY_MS)
+    return prefetcher().start() is not False
 
 
 def _shutdown_engine(old_engine, timeout: float) -> None:
@@ -471,13 +483,15 @@ class SettingsDialog(QDialog):
         engine().speak("This is a test of the Anki text to speech voice.", test_conf)
 
     def _save(self):
+        # Anki may return its own config mapping. Keep the original values
+        # intact until save_config compares them with the edited settings.
+        self.conf = dict(self.conf)
         self.conf["enabled"] = self.enabled_cb.isChecked()
         self.conf["speed"] = self.speed_spin.value()
         self.conf["speak_question"] = self.speak_q_cb.isChecked()
         self.conf["speak_answer"] = self.speak_a_cb.isChecked()
         self.conf["fallback_to_system"] = self.fallback_cb.isChecked()
         save_config(self.conf)
-        _sync_prefetcher_with_config(self.conf)
         tooltip("Anki TTS settings saved")
         self.accept()
 
@@ -487,10 +501,9 @@ class SettingsDialog(QDialog):
 # ---------------------------------------------------------------------------
 
 def toggle_tts():
-    conf = get_config()
+    conf = dict(get_config())
     conf["enabled"] = not conf.get("enabled", True)
     save_config(conf)
-    _sync_prefetcher_with_config(conf)
     state = "enabled" if conf["enabled"] else "disabled"
     tooltip(f"Anki TTS {state}")
 
@@ -501,13 +514,14 @@ def toggle_tts():
 # One warm job at a time. Its collection scan (render + text extraction for
 # every changed card) runs off the UI thread via QueryOp; the main thread only
 # enqueues the result. Profile open and sync scan incrementally, from a
-# watermark committed once the worker has drained the queued clips.
+# watermark committed when the scan completes.
 # ---------------------------------------------------------------------------
 
 _warm_lock = threading.RLock()
 _warm_job: Optional[dict] = None
 _warm_rescan: Optional[dict] = None
 _warm_scheduled = False
+_cache_clear_in_progress = False
 _warm_schedule_token = 0
 _idle_seen_during_queueing = False
 _manual_notify_pending = False
@@ -737,7 +751,6 @@ def _scan_begin(col, since, conf, cache, cancel_event) -> dict:
         "card_ids": [],
         "next": 0,
         "cache": cache,
-        "cached_keys": None,
         "done": False,
         "result": _new_scan_result(since is None),
     }
@@ -767,9 +780,6 @@ def _scan_begin(col, since, conf, cache, cancel_event) -> dict:
         ]
     result["cards"] = len(scan["card_ids"])
     _warm_stats.scan_progress(0, len(scan["card_ids"]))
-    # Incremental scans usually visit few cards, even with a large cache.
-    if result["full"] and scan["card_ids"]:
-        scan["cached_keys"] = cache.cached_keys()
     return scan
 
 
@@ -785,7 +795,6 @@ def _scan_step(col, scan, conf, cancel_event) -> dict:
     """
     result = scan["result"]
     card_ids = scan["card_ids"]
-    cached_keys = scan["cached_keys"]
     index = scan["next"]
     end = min(len(card_ids), index + SCAN_CHUNK_CARDS)
     deadline = time.monotonic() + SCAN_CHUNK_MAX_SECONDS
@@ -805,12 +814,10 @@ def _scan_step(col, scan, conf, cancel_event) -> dict:
         if text:
             key = _cache_key_for_text(text, conf)
             result["speakable_ids"].add(card_id)
-            cached = (
-                key in cached_keys if cached_keys is not None else scan["cache"].has(key)
-            )
-            if not cached:
-                result["missing"].setdefault(key, text)
-                result["missing_by_card"][card_id] = key
+            # These are candidates until we check the cache after rendering.
+            # Live playback may populate it during a long scan.
+            result["missing"].setdefault(key, text)
+            result["missing_by_card"][card_id] = key
         if time.monotonic() >= deadline:
             break
     scan["next"] = index
@@ -819,18 +826,50 @@ def _scan_step(col, scan, conf, cancel_event) -> dict:
         scan["done"] = True
         result["checked_ids"] = card_ids
         result["backlog_more"] = scan["backlog_more"]
-        if scan["max_usn"] is not None:
-            result["watermark"] = {
-                "mod": scan["started"] - 2,
-                "usn": scan["max_usn"],
-                "notetypes": scan["notetype_hashes"],
-                "backlog": _encode_card_ids(
-                    list(result["missing_by_card"]) + scan["backlog_rest"]
-                ),
-                "backlog_cursor": scan["backlog_cursor"],
-                "signature": _scan_signature(conf),
-            }
+        if len(card_ids) <= DIRECT_CACHE_LOOKUP_LIMIT and not scan["backlog_rest"]:
+            _resolve_scan_cache(scan, conf, cancel_event)
+        else:
+            scan["needs_lookup"] = True
     return scan
+
+
+def _resolve_scan_cache(scan, conf, cancel_event) -> dict:
+    """Check each distinct clip, then save only missing cards in the backlog."""
+    result = scan["result"]
+    cache = scan["cache"]
+    items = result["missing"]
+    if cancel_event.is_set():
+        result["aborted"] = True
+        return result
+    if result["full"] and len(items) > DIRECT_CACHE_LOOKUP_LIMIT:
+        cached = cache.cached_keys(wanted=items)
+    else:
+        cached = set()
+        for key in items:
+            if cancel_event.is_set():
+                result["aborted"] = True
+                return result
+            if cache.has(key):
+                cached.add(key)
+    if cached:
+        for key in cached:
+            del items[key]
+        result["missing_by_card"] = {
+            card_id: key for card_id, key in result["missing_by_card"].items()
+            if key in items
+        }
+    if scan["max_usn"] is not None:
+        result["watermark"] = {
+            "mod": scan["started"] - 2,
+            "usn": scan["max_usn"],
+            "notetypes": scan["notetype_hashes"],
+            "backlog": _encode_card_ids(
+                list(result["missing_by_card"]) + scan["backlog_rest"]
+            ),
+            "backlog_cursor": scan["backlog_cursor"],
+            "signature": _scan_signature(conf),
+        }
+    return result
 
 
 def _query_op_class():
@@ -898,7 +937,24 @@ def _on_warm_scan_step(job: dict, scan: Optional[dict]) -> None:
             _finish_warm_job(job)
             return
         if scan["done"]:
-            _on_warm_scan_done(job, scan["result"])
+            if not scan.get("needs_lookup"):
+                _on_warm_scan_done(job, scan["result"])
+                return
+
+            # Bulk file I/O and backlog encoding don't need Anki's sole
+            # collection executor. Let reviews and sync use it immediately.
+            def _lookup_done(future):
+                try:
+                    result = future.result()
+                except Exception as error:
+                    _on_warm_scan_failed(job, error)
+                    return
+                _on_warm_scan_done(job, result)
+
+            _run_in_background(
+                lambda: _resolve_scan_cache(scan, job["conf"], job["cancel"]),
+                _lookup_done,
+            )
             return
 
         def _next_chunk():
@@ -946,12 +1002,13 @@ def _start_warm_job(full: bool = False, manual: bool = False) -> bool:
         return False
 
     with _warm_lock:
-        if _warm_job is not None or _sync_in_progress:
+        if _warm_job is not None or _sync_in_progress or _cache_clear_in_progress:
             _warm_rescan = _merge_rescan(_warm_rescan, full, manual)
             if manual:
                 _show_tooltip(
-                    "TTS audio scan will run after the current "
-                    "scan or sync finishes"
+                    "TTS audio scan will run after the cache is cleared"
+                    if _cache_clear_in_progress
+                    else "TTS audio scan will run after the current scan or sync finishes"
                 )
             return False
         if _warm_rescan is not None:
@@ -1020,12 +1077,14 @@ def _on_warm_scan_failed(job: dict, error) -> None:
 def _on_warm_scan_done(job: dict, result: dict) -> None:
     global _backlog_refill_pending
     try:
-        if not _warm_job_is_current(job) or result.get("aborted"):
-            return
-        if not _prefetch_enabled(get_config()):
+        if (
+            not _warm_job_is_current(job)
+            or result.get("aborted")
+            or not _prefetch_enabled(get_config())
+        ):
+            _finish_warm_job(job)
             return
         state = audio_cache_state()
-        worker = job["worker"]
         # Record coverage before enqueueing so results that arrive while we
         # are still queueing update the new counters, not stale ones.
         _record_scan_stats(result)
@@ -1041,19 +1100,33 @@ def _on_warm_scan_done(job: dict, result: dict) -> None:
             # Commit now, not when the queue drains: with a 30k backlog the
             # worker rarely drains before quit, which forced a full rescan on
             # every launch. Unfinished cards are carried in the backlog.
+            if job.get("rewind_backlog"):
+                result["watermark"]["backlog_cursor"] = 0
             state.set_meta(
                 _watermark_meta_key(job["collection"]), result["watermark"]
             )
             _flush_state_in_background()
             _backlog_refill_pending = bool(result.get("backlog_more"))
 
-        queued = 0
-        for index, (key, text) in enumerate(items.items()):
-            if index % SCAN_CHECK_EVERY_ITEMS == SCAN_CHECK_EVERY_ITEMS - 1:
-                if not _warm_job_is_current(job) or not _prefetch_enabled(
-                    get_config()
-                ):
-                    break
+        _queue_warm_batch(job, state, iter(items.items()))
+    except Exception as error:
+        _on_warm_scan_failed(job, error)
+
+
+def _queue_warm_batch(job, state, items) -> None:
+    """Give the UI a turn between batches of a large warm-up."""
+    try:
+        if not _warm_job_is_current(job) or not _prefetch_enabled(get_config()):
+            _finish_warm_job(job)
+            return
+        worker = job["worker"]
+        for _ in range(QUEUE_BATCH_SIZE):
+            item = next(items, None)
+            if item is None:
+                job["completed"] = True
+                _finish_warm_job(job)
+                return
+            key, text = item
             if not state.can_retry(key):
                 continue
             # Mark before enqueue so a fast worker result can't be
@@ -1066,17 +1139,13 @@ def _on_warm_scan_done(job: dict, result: dict) -> None:
                 log.warning("Could not queue TTS audio", exc_info=True)
                 accepted = False
             if accepted:
-                queued += 1
+                job["queued"] += 1
             else:
                 state.cancel_pending(key)
 
-        job["queued"] = queued
-        job["completed"] = True
-    except Exception:
-        log.exception("TTS audio warm-up failed")
-        _warm_stats.record_error("audio warm-up failed")
-    finally:
-        _finish_warm_job(job)
+        QTimer.singleShot(0, lambda: _queue_warm_batch(job, state, items))
+    except Exception as error:
+        _on_warm_scan_failed(job, error)
 
 
 def _finish_warm_job(job: dict) -> None:
@@ -1159,8 +1228,22 @@ def _cancel_scheduled_auto_warm() -> None:
         _warm_scheduled = False
 
 
+def _discard_warm_requests() -> None:
+    """Discard all work requested before a cache reset or settings change."""
+    global _warm_rescan, _manual_notify_pending, _backlog_refill_pending
+    _cancel_scheduled_auto_warm()
+    _cancel_running_warm_job()
+    with _warm_lock:
+        _warm_rescan = None
+        _manual_notify_pending = False
+        _backlog_refill_pending = False
+
+
 def warm_all_audio_cache():
     """Rescan every card and queue missing question audio in the background."""
+    # This full scan includes anything an earlier startup or sync timer
+    # would pick up. Leave timers scheduled by subsequent syncs alone.
+    _cancel_scheduled_auto_warm()
     _start_warm_job(full=True, manual=True)
 
 
@@ -1244,7 +1327,7 @@ def _on_audio_prefetch_idle() -> None:
 
 
 def _on_prefetch_idle_main() -> None:
-    """Worker drained: commit the scan watermark and notify manual runs.
+    """Worker drained: refill the backlog and notify manual runs.
 
     Runs via run_on_main: an exception here would surface as Anki's error
     dialog, so it is logged instead.
@@ -1421,7 +1504,10 @@ def _reset_scan_stats() -> None:
 
 def clear_audio_cache():
     """Stop background audio generation and remove cached TTS audio files."""
-    _cancel_running_warm_job()
+    global _cache_clear_in_progress
+    if _cache_clear_in_progress:
+        return
+    _discard_warm_requests()
     if not _drain_audio_generation(CLEAR_AUDIO_CACHE_STOP_TIMEOUT_SECONDS):
         tooltip(
             "Skipped clearing TTS audio cache because audio generation is still in progress"
@@ -1433,10 +1519,16 @@ def clear_audio_cache():
     _warm_stats.clear_errors()
     audio_cache_state().clear()
     # Unlinking tens of thousands of files must not freeze the UI.
-    _run_in_background(
-        lambda: _remove_cached_audio_files(cache),
-        _on_audio_cache_cleared,
-    )
+    _cache_clear_in_progress = True
+    generation = _profile_generation
+    try:
+        _run_in_background(
+            lambda: _remove_cached_audio_files(cache),
+            lambda future: _on_audio_cache_cleared(future, generation),
+        )
+    except Exception:
+        _cache_clear_in_progress = False
+        raise
 
 
 def _remove_cached_audio_files(cache) -> int:
@@ -1446,14 +1538,21 @@ def _remove_cached_audio_files(cache) -> int:
     return removed
 
 
-def _on_audio_cache_cleared(future) -> None:
+def _on_audio_cache_cleared(future, generation) -> None:
+    global _cache_clear_in_progress
+    _cache_clear_in_progress = False
     try:
         removed = future.result()
     except Exception as error:
         log.warning("Clearing TTS audio cache failed", exc_info=True)
-        tooltip(f"Clearing TTS audio cache failed: {error}")
-        return
-    tooltip(f"Cleared {removed} TTS audio files")
+        message = f"Clearing TTS audio cache failed: {error}"
+    else:
+        message = f"Cleared {removed} TTS audio files"
+    if not _shutting_down and generation == _profile_generation:
+        tooltip(message)
+    # A warm request made during deletion must see the post-clear files.
+    if _warm_rescan is not None and _warm_job is None and not _sync_in_progress:
+        _start_warm_job()
 
 
 def _run_in_background(task, on_done=None) -> None:
@@ -1625,6 +1724,10 @@ def _rewind_backlog() -> None:
     collection = mw.col
     if collection is None:
         return
+    # A running scan already read its cursor. Preserve the rewind when it
+    # publishes its watermark, before the requested retry starts.
+    if _warm_job is not None and _warm_job["collection"] is collection:
+        _warm_job["rewind_backlog"] = True
     state = audio_cache_state()
     meta_key = _watermark_meta_key(collection)
     value = state.get_meta(meta_key)

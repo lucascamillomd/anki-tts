@@ -122,13 +122,16 @@ class AudioCache:
             if self._total_bytes is not None:
                 self._total_bytes = max(0, self._total_bytes - size)
 
-    def cached_keys(self):
+    def cached_keys(self, wanted=None):
         """Set of keys with usable cached audio, from a single directory scan."""
         keys = set()
         for entry in self._scan_audio_entries():
+            key = entry.name[:-len(".mp3")]
+            if wanted is not None and key not in wanted:
+                continue
             try:
                 if entry.stat().st_size >= MIN_AUDIO_BYTES:
-                    keys.add(entry.name[:-len(".mp3")])
+                    keys.add(key)
             except FileNotFoundError:
                 continue
         return keys
