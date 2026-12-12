@@ -19,6 +19,7 @@ import time
 import logging
 import platform
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Callable
 
@@ -67,6 +68,19 @@ _NETWORK_ERRNOS = {
 
 class _SpeechCancelled(Exception):
     pass
+
+
+class _ClipWaitTimeout(Exception):
+    """Another request still owns the clip. Edge itself hasn't failed."""
+
+
+@dataclass(frozen=True)
+class _EdgeRequest:
+    """One live deadline across attempts, or a background cancellation event."""
+
+    generation_id: Optional[int] = None
+    deadline: Optional[float] = None
+    prefetch_cancel: Optional[threading.Event] = None
 
 
 class _ProcessStartError(Exception):
@@ -403,6 +417,7 @@ class TTSEngine:
         self._loop_lock = threading.Lock()
         self._futures_lock = threading.Lock()
         self._prefetch_futures = set()
+        self._prefetch_cancel = threading.Event()
         self._live_futures = {}
         self._local = threading.local()
         # One speech worker consumes a single-slot mailbox: the latest
@@ -444,9 +459,10 @@ class TTSEngine:
 
     def _edge_missing_reason(self) -> Optional[str]:
         """Why bundled edge_tts could not be imported (None when fine/unchecked)."""
-        with self._lazy_lock:
-            if not self._edge_tts_checked or self._edge_tts is not None:
-                return None
+        # The monitor runs on the UI thread. The import publishes the module
+        # before setting checked, so an in-progress load is still unchecked.
+        if not self._edge_tts_checked or self._edge_tts is not None:
+            return None
         return "Edge TTS not installed: " + _edge_error_reason(
             _edge_import_error or RuntimeError("edge_tts import failed")
         )
@@ -579,6 +595,13 @@ class TTSEngine:
         if not self._is_generation_current(generation_id):
             raise _SpeechCancelled()
 
+    def _check_request(self, request: _EdgeRequest) -> None:
+        if self._shutdown or (
+            request.prefetch_cancel is not None and request.prefetch_cancel.is_set()
+        ):
+            raise _SpeechCancelled()
+        self._raise_if_cancelled(request.generation_id)
+
     def _is_generation_current_locked(
         self, generation_id: Optional[int]
     ) -> bool:
@@ -609,6 +632,7 @@ class TTSEngine:
         while Edge is paused by the circuit breaker (not a card failure).
         """
         self._local.prefetch_error = None
+        request = _EdgeRequest(prefetch_cancel=self._prefetch_cancel)
         if not text or self._audio_cache is None:
             self._local.prefetch_error = "audio cache disabled"
             return False
@@ -626,14 +650,11 @@ class TTSEngine:
             # prefetch_pause_seconds() and the monitor shows the reason.
             return None
 
-        self._local.prefetch = True
         try:
             # Prefetch is intentionally decoupled from the live playback
             # generation: a card advance during review (speak()->stop()) must
             # not cancel or delete in-flight warm-up work.
-            self._generate_edge_cached(
-                text, speed, edge_tts, generation_id=None
-            )
+            self._generate_edge_cached(text, speed, edge_tts, request)
         except _SpeechCancelled:
             return None
         except AudioTooSmallError as e:
@@ -671,8 +692,6 @@ class TTSEngine:
             self._record_edge_success()
             self._cleanup_cache()
             return True
-        finally:
-            self._local.prefetch = False
 
     def last_prefetch_error(self) -> Optional[str]:
         """Reason for this thread's last failed prefetch() (None if none)."""
@@ -681,6 +700,10 @@ class TTSEngine:
     def cancel_prefetch(self) -> None:
         """Cancel in-flight background Edge requests (used on stop/close)."""
         with self._futures_lock:
+            # Include workers waiting for a clip or the first import, before
+            # they have a future. A subsequent restart gets a fresh event.
+            self._prefetch_cancel.set()
+            self._prefetch_cancel = threading.Event()
             futures = list(self._prefetch_futures)
         for future in futures:
             future.cancel()
@@ -764,20 +787,25 @@ class TTSEngine:
                 self._count_fallback("edge_tts not installed")
         if edge_tts is not None:
             started = time.monotonic()
+            request = _EdgeRequest(generation_id, started + self.EDGE_LIVE_TIMEOUT_SECONDS)
             for attempt in range(2):
                 generated = None
                 uncached = None
                 try:
                     if self._audio_cache is None:
                         uncached = self._generate_edge_uncached(
-                            text, speed, edge_tts, generation_id
+                            text, speed, edge_tts, request
                         )
                     else:
                         generated = self._generate_edge_cached(
-                            text, speed, edge_tts, generation_id
+                            text, speed, edge_tts, request
                         )
                 except _SpeechCancelled:
                     raise
+                except _ClipWaitTimeout:
+                    self._raise_if_cancelled(generation_id)
+                    self._count_fallback("waiting for cached audio")
+                    break
                 except AudioTooSmallError as e:
                     # Content-level glitch, not Edge being down: fall back
                     # for this card but keep using Edge for the session.
@@ -794,8 +822,9 @@ class TTSEngine:
                     reason = _edge_error_reason(e)
                     if (
                         attempt == 0
-                        and time.monotonic() - started
-                        < self.LIVE_RETRY_WINDOW_SECONDS
+                        and time.monotonic() - started < min(
+                            self.LIVE_RETRY_WINDOW_SECONDS, self.EDGE_LIVE_TIMEOUT_SECONDS
+                        )
                         and _is_transient_edge_error(e)
                     ):
                         log.info("Edge TTS failed (%s); retrying once", reason)
@@ -900,31 +929,39 @@ class TTSEngine:
         text: str,
         speed: float,
         edge_tts,
-        generation_id: Optional[int] = None,
+        request: _EdgeRequest,
     ) -> Optional[Path]:
-        if self._audio_cache is None:
+        cache = self._audio_cache
+        if cache is None:
             return None
 
         # Both callers checked the cache just before; re-check under the lock.
         key = self._cache_key(text, speed)
-        lock = self._audio_cache.generation_lock(key)
+        lock = cache.generation_lock(key)
         # Another thread may be generating this clip (the prefetch worker on
         # the card on screen): live speech must stay cancellable meanwhile.
-        while not lock.acquire(timeout=self.GENERATION_LOCK_POLL_SECONDS):
-            self._raise_if_cancelled(generation_id)
+        while True:
+            self._check_request(request)
+            wait = self.GENERATION_LOCK_POLL_SECONDS
+            if request.deadline is not None:
+                wait = min(wait, request.deadline - time.monotonic())
+                if wait <= 0:
+                    raise _ClipWaitTimeout()
+            if lock.acquire(timeout=wait):
+                break
         try:
-            cached = self._audio_cache.get(key)
+            self._check_request(request)
+            cached = cache.get(key)
             if cached is not None:
                 return cached
 
-            tmp = self._audio_cache.temp_path_for_key(key)
+            tmp = cache.temp_path_for_key(key)
             try:
-                self._raise_if_cancelled(generation_id)
-                self._save_edge_audio(text, speed, edge_tts, tmp)
+                self._save_edge_audio(text, speed, edge_tts, tmp, request)
                 # Always publish a finished clip, even if the card was
                 # advanced meanwhile: it is valid and will be reused. Only
                 # playback checks the generation.
-                return self._audio_cache.store_from_temp(key, tmp)
+                return cache.store_from_temp(key, tmp)
             except Exception:
                 try:
                     tmp.unlink()
@@ -939,13 +976,13 @@ class TTSEngine:
         text: str,
         speed: float,
         edge_tts,
-        generation_id: Optional[int] = None,
+        request: _EdgeRequest,
     ) -> Path:
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f:
             tmp = Path(f.name)
         try:
-            self._raise_if_cancelled(generation_id)
-            self._save_edge_audio(text, speed, edge_tts, tmp)
+            self._check_request(request)
+            self._save_edge_audio(text, speed, edge_tts, tmp, request)
             generated_audio_size(tmp)
             return tmp
         except Exception:
@@ -1024,16 +1061,12 @@ class TTSEngine:
         for future in stale:
             future.cancel()
 
-    def _save_edge_audio(self, text: str, speed: float, edge_tts, path) -> None:
+    def _save_edge_audio(
+        self, text: str, speed: float, edge_tts, path, request: _EdgeRequest
+    ) -> None:
         """Generate Edge TTS audio at path on the engine's asyncio loop."""
         rate_pct = int((speed - 1.0) * 100)
         rate_str = f"+{rate_pct}%" if rate_pct >= 0 else f"{rate_pct}%"
-        is_prefetch = getattr(self._local, "prefetch", False)
-        timeout = (
-            self.EDGE_REQUEST_TIMEOUT_SECONDS
-            if is_prefetch
-            else self.EDGE_LIVE_TIMEOUT_SECONDS
-        )
         tmp_path = os.fspath(path)
 
         async def _generate():
@@ -1048,14 +1081,22 @@ class TTSEngine:
                 raise
 
         loop = self._ensure_loop()
-        future = asyncio.run_coroutine_threadsafe(_generate(), loop)
         with self._futures_lock:
-            if is_prefetch:
+            # A stop or a new card can arrive while the loop is starting.
+            # Submit and register atomically with respect to cancellation.
+            self._check_request(request)
+            timeout = self.EDGE_REQUEST_TIMEOUT_SECONDS
+            if request.deadline is not None:
+                timeout = request.deadline - time.monotonic()
+                if timeout <= 0:
+                    raise _ClipWaitTimeout()
+            future = asyncio.run_coroutine_threadsafe(_generate(), loop)
+            if request.prefetch_cancel is not None:
                 self._prefetch_futures.add(future)
             else:
                 self._live_futures[future] = self._cache_key(text, speed)
         try:
-            future.result(timeout=timeout + 5)
+            future.result(timeout=timeout if request.deadline is not None else timeout + 5)
         except concurrent.futures.CancelledError:
             raise _SpeechCancelled()
         except _TIMEOUT_ERRORS:

@@ -1395,6 +1395,64 @@ class ReviewerHookTests(unittest.TestCase):
         worker.result_callback("shared", _DEFAULT_CONFIG, True, None)
         self.assertEqual(self.addon.audio_cache_status_snapshot()["cache"]["cached"], 2)
 
+    def test_small_full_scan_only_checks_distinct_speakable_clips(self):
+        from unittest.mock import patch
+
+        cache, _, _, worker = self._warm_with_cache(
+            Path(self._user_files.name),
+            {i: _FakeDueCard(i, text) for i, text in enumerate(
+                ["shared", "shared", "missing", "missing", "<img src=x>"], 1
+            )},
+        )
+        self._write_cached_audio(cache, "shared")
+        self._write_cached_audio(cache, "unrelated")
+        with patch.object(cache, "_scan_audio_entries", wraps=cache._scan_audio_entries) as walk, \
+             patch.object(cache, "has", wraps=cache.has) as lookup:
+            self.addon.warm_all_audio_cache()
+            self._run_all_timers()
+            walk.assert_not_called()
+            self.assertEqual(lookup.call_count, 2)
+        self.assertEqual(self.addon.monitor_snapshot().cached, 2)
+        self.assertEqual(worker.enqueued, [("missing", _DEFAULT_CONFIG)])
+
+    def test_bulk_lookup_sees_audio_added_during_render_and_yields_to_anki(self):
+        cards = {i: _FakeDueCard(i, f"card {i}") for i in range(1500)}
+        cache, _, collection, worker = self._warm_with_cache(
+            Path(self._user_files.name), cards
+        )
+        self.addon.warm_all_audio_cache()
+        self._run_next_timer()
+        self._write_cached_audio(cache, "card 0")
+        while len(collection.get_card_ids) < len(cards):
+            self._run_next_timer()
+
+        # The collection task returns before inspecting thousands of files.
+        self.assertEqual(worker.enqueued, [])
+        self.assertEqual(self.hooks.background_calls[-1]["kwargs"], {"uses_collection": False})
+        self._run_next_timer()
+        self.assertGreater(len(worker.enqueued), 0)
+        self.assertLess(len(worker.enqueued), 1499)
+        self._run_all_timers()
+        self.assertEqual([text for text, _ in worker.enqueued],
+                         [f"card {i}" for i in range(1, 1500)])
+        self.assertEqual(self.addon.monitor_snapshot().cached, 1)
+        watermark = self.addon._load_watermark(collection, _DEFAULT_CONFIG)
+        self.assertEqual(watermark["backlog"], list(range(1, 1500)))
+
+    def test_disabling_during_queueing_drops_all_remaining_batches(self):
+        cards = {i: _FakeDueCard(i, f"card {i}") for i in range(1500)}
+        _, state, _, worker = self._warm_with_cache(Path(self._user_files.name), cards)
+        self.addon.warm_all_audio_cache()
+        while not worker.enqueued:
+            self._run_next_timer()
+        first = len(worker.enqueued)
+        self.assertLess(first, len(cards))
+        self.addon.toggle_tts()
+        self._run_all_timers()
+        self.assertEqual(len(worker.enqueued), first)
+        self.assertEqual(state.summary()["pending"], 0)
+        self.assertIsNone(self.addon._warm_job)
+
     def test_incremental_scan_does_not_walk_cache_directory(self):
         from unittest.mock import patch
 
@@ -1905,6 +1963,78 @@ class ReviewerHookTests(unittest.TestCase):
 
             self.assertEqual(collection.find_queries, ["is:due", "", "is:due", ""])
 
+    def _save_speed(self, speed):
+        dialog = object.__new__(self.addon.SettingsDialog)
+        dialog.conf = self.addon.get_config()
+        dialog.enabled_cb = _FakeCheckBox(True)
+        dialog.speed_spin = _FakeSpinBox(speed)
+        dialog.speak_q_cb = _FakeCheckBox(True)
+        dialog.speak_a_cb = _FakeCheckBox(False)
+        dialog.fallback_cb = _FakeCheckBox(True)
+        dialog.accept = lambda: None
+        dialog._save()
+
+    def test_speed_change_replaces_pending_work_without_waiting_for_sync(self):
+        _, state, collection, old = self._warm_with_cache(
+            Path(self._user_files.name), {1: _FakeDueCard(1, "hello")}
+        )
+        self.addon.warm_all_audio_cache()
+        self._run_all_timers()
+        self.assertEqual(state.summary()["pending"], 1)
+        replacement = _FakePrefetcher()
+        self.addon.AudioPrefetcher = lambda _engine: replacement
+
+        self._save_speed(1.25)
+        self._run_all_timers()
+
+        self.assertTrue(old.stopped)
+        self.assertIsNone(state.entry(self._cache_key("hello", speed=1.5)))
+        self.assertEqual([(text, conf["speed"]) for text, conf in replacement.enqueued],
+                         [("hello", 1.25)])
+        self._save_speed(1.25)
+        self._run_all_timers()
+        self.assertFalse(replacement.stopped)
+        self.assertEqual(collection.get_card_ids, [1, 1])
+
+    def test_saving_speed_mid_scan_never_queues_the_previous_speed(self):
+        self.addon.SCAN_CHUNK_CARDS = 1
+        _, worker = self._set_up_auto_warm(
+            {i: _FakeDueCard(i, f"card {i}") for i in (1, 2)}
+        )
+        self.addon.warm_all_audio_cache()
+        self._run_next_timer()
+        self._save_speed(1.25)
+        self._run_all_timers()
+        self.assertEqual([conf["speed"] for _, conf in worker.enqueued], [1.25, 1.25])
+
+    def test_reenabling_tts_resumes_automatic_warming(self):
+        self.set_config(enabled=False)
+        collection, worker = self._set_up_auto_warm({1: _FakeDueCard(1, "hello")})
+        self.addon.toggle_tts()
+        self.assertEqual(collection.get_card_ids, [])
+        self._run_all_timers()
+        self.assertEqual(worker.enqueued, [("hello", _DEFAULT_CONFIG)])
+
+    def test_manual_full_scan_supersedes_an_earlier_auto_warm_timer(self):
+        collection, worker = self._set_up_auto_warm({1: _FakeDueCard(1, "hello")})
+        self.addon.on_sync_did_finish()
+        _, auto_warm = self.hooks.timers.pop()
+        self.addon.warm_all_audio_cache()
+        self._run_all_timers()
+        auto_warm()
+        self._run_all_timers()
+        self.assertEqual(collection.get_card_ids, [1])
+        self.assertEqual(len(worker.enqueued), 1)
+
+    def test_settings_detect_speed_change_with_shared_config_mapping(self):
+        collection, worker = self._set_up_auto_warm({1: _FakeDueCard(1, "hello")})
+        manager = self.addon.mw.addonManager
+        manager.getConfig = lambda _name: manager.config
+        self._save_speed(1.25)
+        self._run_all_timers()
+        self.assertEqual(collection.get_card_ids, [1])
+        self.assertEqual(worker.enqueued[0][1]["speed"], 1.25)
+
     def test_sync_will_start_cancels_scheduled_and_running_warm(self):
         collection, prefetcher = self._set_up_auto_warm(
             {1: _FakeDueCard(1, "speakable")}
@@ -2105,6 +2235,24 @@ class ReviewerHookTests(unittest.TestCase):
 
             self.assertEqual(collection.get_card_ids[:2], [1, 2])
 
+    def test_retry_during_scan_keeps_the_rewind_when_that_scan_commits(self):
+        self.addon.BACKLOG_SCAN_CARDS = 1
+        _, state, collection, worker = self._warm_with_cache(
+            Path(self._user_files.name),
+            {i: _FakeDueCard(i, f"card {i}") for i in range(1, 4)},
+        )
+        state.set_meta(self.addon._watermark_meta_key(collection), {
+            "signature": self.addon._scan_signature(_DEFAULT_CONFIG),
+            "mod": 0, "usn": 0, "notetypes": {},
+            "backlog": "1,1,1", "backlog_cursor": 2,
+        })
+        state.mark_failed(self._cache_key("card 1"), "offline", "card 1")
+        self.addon._start_warm_job()  # already selected the second slice
+        self.addon.retry_failed_audio_cache()
+        self._run_all_timers()
+
+        self.assertEqual([text for text, _ in worker.enqueued], ["card 2", "card 1"])
+
     def test_edge_tts_update_retries_failures_in_backoff_once(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -2298,6 +2446,34 @@ class ReviewerHookTests(unittest.TestCase):
             state.summary(),
             {"pending": 0, "failed": 0},
         )
+
+    def test_clear_discards_scheduled_and_deferred_warm_requests(self):
+        collection, worker = self._set_up_auto_warm({1: _FakeDueCard(1, "hello")})
+        self.addon.warm_all_audio_cache()
+        self.addon.warm_all_audio_cache()  # queued rescan
+        self.addon.on_sync_did_finish()  # delayed automatic scan
+        self.addon.clear_audio_cache()
+        self._run_all_timers()
+
+        self.assertEqual(collection.get_card_ids, [])
+        self.assertEqual(worker.enqueued, [])
+        self.assertIsNone(self.addon._prefetcher)
+        self.assertIsNone(self.addon._load_watermark(collection, _DEFAULT_CONFIG))
+
+    def test_new_warm_request_waits_for_background_deletion(self):
+        cache, _, collection, worker = self._warm_with_cache(
+            Path(self._user_files.name), {1: _FakeDueCard(1, "hello")}
+        )
+        self._write_cached_audio(cache, "hello")
+        self.addon.clear_audio_cache()
+        _, finish_clear = self.hooks.timers.pop(0)
+        self.addon.warm_all_audio_cache()
+        self._run_all_timers()
+        self.assertEqual(collection.get_card_ids, [])
+        finish_clear()
+        self._run_all_timers()
+        self.assertEqual(collection.get_card_ids, [1])
+        self.assertEqual(worker.enqueued, [("hello", _DEFAULT_CONFIG)])
 
     def test_confirm_clear_audio_cache_asks_first(self):
         calls = []

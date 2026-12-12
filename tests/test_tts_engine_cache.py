@@ -21,6 +21,7 @@ _TTS_ENGINE_MODULE = load_addon_module("tts_engine")
 AudioCache = _AUDIO_CACHE_MODULE.AudioCache
 speech_cache_key = _AUDIO_CACHE_MODULE.speech_cache_key
 TTSEngine = _TTS_ENGINE_MODULE.TTSEngine
+_EdgeRequest = _TTS_ENGINE_MODULE._EdgeRequest
 
 FAKE_EDGE_BYTES = b"edge-mp3" * 200
 CACHED_BYTES = b"cached-mp3" * 120
@@ -316,6 +317,27 @@ class TTSEngineCacheTests(unittest.TestCase):
             self.assertEqual(system_calls, [])
             self.assertFalse(lock.locked())
 
+    def test_live_timeout_covers_wait_for_a_prefetch_of_the_same_clip(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = AudioCache(tmpdir)
+            engine = TTSEngine(audio_cache=cache)
+            self.addCleanup(engine.shutdown)
+            engine.EDGE_LIVE_TIMEOUT_SECONDS = 0.05
+            engine._get_edge_tts = lambda: FakeEdgeTTS
+            engine._play_file = Mock()
+            engine._speak_system = Mock()
+            key = speech_cache_key("hello", engine.EDGE_VOICE, 1.5)
+
+            with cache.generation_lock(key):
+                engine.speak("hello", {})
+                finished = engine.wait_for_speech(timeout=1)
+                if not finished:
+                    engine.stop()
+            self.assertTrue(finished, "review waited for the background request")
+            engine._speak_system.assert_called_once()
+            self.assertEqual(FakeEdgeTTS.saved_texts, [])
+            self.assertEqual(engine.edge_status()["consecutive_failures"], 0)
+
     def test_play_cached_file_removes_temp_playback_file_after_playing(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             cached = Path(tmpdir) / "cached.mp3"
@@ -551,13 +573,13 @@ class TTSEngineCacheTests(unittest.TestCase):
 
             cache.temp_path_for_key = lambda key: OSErrorTempPath()
 
-            def fail_save(text, speed, edge_tts, path):
+            def fail_save(text, speed, edge_tts, path, request):
                 raise original
 
             engine._save_edge_audio = fail_save
 
             with self.assertRaises(RuntimeError) as raised:
-                engine._generate_edge_cached("hello", 1.5, FakeEdgeTTS)
+                engine._generate_edge_cached("hello", 1.5, FakeEdgeTTS, _EdgeRequest())
 
             self.assertIs(raised.exception, original)
 
@@ -677,7 +699,7 @@ class TTSEngineCacheTests(unittest.TestCase):
             release = threading.Event()
             results = []
 
-            def blocking_save(text, speed, edge_tts, path):
+            def blocking_save(text, speed, edge_tts, path, request):
                 entered.set()
                 release.wait(timeout=2)
                 Path(path).write_bytes(FAKE_EDGE_BYTES)
@@ -850,6 +872,31 @@ class TTSEngineCacheTests(unittest.TestCase):
                 TTSEngine.EDGE_LIVE_TIMEOUT_SECONDS,
             )
 
+    def test_retry_does_not_get_another_live_timeout(self):
+        for cached in (True, False):
+            with self.subTest(cached=cached), tempfile.TemporaryDirectory() as tmpdir:
+                engine = TTSEngine(audio_cache=AudioCache(tmpdir) if cached else None)
+                self.addCleanup(engine.shutdown)
+                engine._get_edge_tts = lambda: FlakyOnceEdgeTTS
+                engine._play_file = Mock()
+                engine._speak_system = Mock()
+                FlakyOnceEdgeTTS.calls = 0
+                timeouts = []
+                wait_for = asyncio.wait_for
+                clock = Mock()
+                clock.monotonic.return_value = 100.0
+
+                async def record_timeout(task, timeout):
+                    timeouts.append(timeout)
+                    clock.monotonic.return_value = 103.0
+                    return await wait_for(task, timeout)
+
+                with patch.object(_TTS_ENGINE_MODULE, "time", clock), \
+                     patch.object(asyncio, "wait_for", record_timeout):
+                    engine._speak("retry", {})
+                self.assertEqual(timeouts, [10, 7])
+                engine._play_file.assert_called_once()
+
     def test_outdated_edge_tts_import_warns_and_reports_version(self):
         old = types.ModuleType("edge_tts")
         old.__version__ = "7.2.8"
@@ -962,7 +1009,7 @@ class TTSEngineCacheTests(unittest.TestCase):
             release_live = threading.Event()
             played = []
 
-            def live_save(text, speed, edge_tts, path):
+            def live_save(text, speed, edge_tts, path, request):
                 live_entered.set()
                 release_live.wait(timeout=2)
                 Path(path).write_bytes(FAKE_EDGE_BYTES)
@@ -979,7 +1026,7 @@ class TTSEngineCacheTests(unittest.TestCase):
             self.assertTrue(live_entered.wait(timeout=1))
 
             engine._save_edge_audio = (
-                lambda text, speed, edge_tts, path:
+                lambda text, speed, edge_tts, path, request:
                 Path(path).write_bytes(FAKE_EDGE_BYTES)
             )
             engine.prefetch("prefetch", {"speed": 1.5})
@@ -987,6 +1034,28 @@ class TTSEngineCacheTests(unittest.TestCase):
 
             self.assertTrue(engine.wait_for_speech(timeout=1))
             self.assertEqual(played, [FAKE_EDGE_BYTES])
+
+    def test_monitor_does_not_wait_for_edge_import(self):
+        engine = TTSEngine()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_import():
+            entered.set()
+            release.wait(timeout=2)
+            return FakeEdgeTTS
+
+        with patch.object(_TTS_ENGINE_MODULE, "_import_edge_tts", slow_import):
+            loader = threading.Thread(target=engine._get_edge_tts)
+            loader.start()
+            try:
+                self.assertTrue(entered.wait(timeout=1))
+                status = engine.status_snapshot()
+                self.assertFalse(status["edge"]["open"])
+                self.assertTrue(loader.is_alive(), "monitor blocked on the import lock")
+            finally:
+                release.set()
+                loader.join(timeout=1)
 
     def test_edge_tts_lazy_load_is_shared_across_threads(self):
         engine = TTSEngine()
@@ -1066,7 +1135,7 @@ class TTSEngineCacheTests(unittest.TestCase):
             played = []
             system_calls = []
 
-            def blocking_save(text, speed, edge_tts, path):
+            def blocking_save(text, speed, edge_tts, path, request):
                 entered.set()
                 release.wait(timeout=2)
                 Path(path).write_bytes(FAKE_EDGE_BYTES)
@@ -1098,7 +1167,7 @@ class TTSEngineCacheTests(unittest.TestCase):
             engine = TTSEngine(audio_cache=cache)
             key = speech_cache_key("hello", engine.EDGE_VOICE, 1.5)
 
-            def save_then_stop(text, speed, edge_tts, path):
+            def save_then_stop(text, speed, edge_tts, path, request):
                 Path(path).write_bytes(FAKE_EDGE_BYTES)
                 engine.stop()
 
@@ -1108,7 +1177,7 @@ class TTSEngineCacheTests(unittest.TestCase):
                 "hello",
                 1.5,
                 FakeEdgeTTS,
-                engine._begin_generation(),
+                _EdgeRequest(engine._begin_generation()),
             )
 
             self.assertEqual(path, cache.path_for_key(key))
@@ -1121,14 +1190,14 @@ class TTSEngineCacheTests(unittest.TestCase):
             key = speech_cache_key("hello", engine.EDGE_VOICE, 1.5)
 
             engine._save_edge_audio = (
-                lambda text, speed, edge_tts, path:
+                lambda text, speed, edge_tts, path, request:
                 Path(path).write_bytes(FAKE_EDGE_BYTES)
             )
 
             generation_id = engine._begin_generation()
             generate_thread = threading.Thread(
                 target=lambda: engine._generate_edge_cached(
-                    "hello", 1.5, FakeEdgeTTS, generation_id
+                    "hello", 1.5, FakeEdgeTTS, _EdgeRequest(generation_id)
                 )
             )
             generate_thread.start()
@@ -1212,7 +1281,7 @@ class TTSEngineCacheTests(unittest.TestCase):
             release = threading.Event()
             piper_calls = []
 
-            def fail_after_stop(text, speed, edge_tts, path):
+            def fail_after_stop(text, speed, edge_tts, path, request):
                 entered.set()
                 release.wait(timeout=2)
                 raise RuntimeError("network failed after stop")
@@ -1278,6 +1347,35 @@ class TTSEngineCacheTests(unittest.TestCase):
             self.assertFalse(engine.edge_status()["open"])
             self.assertEqual(engine.edge_status()["consecutive_failures"], 0)
 
+    def test_cancel_prefetch_stops_waiter_before_it_can_start_a_download(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = AudioCache(tmpdir)
+            engine = TTSEngine(audio_cache=cache)
+            self.addCleanup(engine.shutdown)
+            entered = threading.Event()
+            results = []
+            key = speech_cache_key("hello", engine.EDGE_VOICE, 1.5)
+            lock = cache.generation_lock(key)
+
+            def get_lock(_key):
+                entered.set()
+                return lock
+
+            cache.generation_lock = get_lock
+            engine._get_edge_tts = lambda: FakeEdgeTTS
+            thread = threading.Thread(target=lambda: results.append(engine.prefetch("hello", {})))
+            with lock:
+                thread.start()
+                self.assertTrue(entered.wait(1))
+                engine.cancel_prefetch()
+                thread.join(timeout=1)
+                stopped = not thread.is_alive()
+            thread.join(timeout=1)
+            self.assertTrue(stopped, "cancelled worker still waiting on live speech")
+            self.assertEqual(results, [None])
+            self.assertEqual(FakeEdgeTTS.saved_texts, [])
+            self.assertTrue(engine.prefetch("hello", {}))
+
     def test_shutdown_cancels_requests_and_stops_loop_quickly(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             cache = AudioCache(Path(tmpdir))
@@ -1333,6 +1431,31 @@ class TTSEngineCacheTests(unittest.TestCase):
             self.assertTrue(engine.wait_for_speech(timeout=2))
             self.assertEqual(played, [FAKE_EDGE_BYTES])
             self.assertFalse(engine.edge_status()["open"])
+
+    def test_new_card_cancels_before_first_request_is_submitted(self):
+        engine = TTSEngine()
+        self.addCleanup(engine.shutdown)
+        engine._get_edge_tts = lambda: FakeEdgeTTS
+        engine._play_file = Mock()
+        entered = threading.Event()
+        release = threading.Event()
+        ensure_loop = engine._ensure_loop
+
+        def slow_loop_start():
+            entered.set()
+            release.wait(timeout=2)
+            return ensure_loop()
+
+        engine._ensure_loop = slow_loop_start
+        engine.speak("first", {})
+        try:
+            self.assertTrue(entered.wait(1))
+            engine.speak("second", {})
+        finally:
+            release.set()
+        self.assertTrue(engine.wait_for_speech(timeout=1))
+        self.assertEqual(FakeEdgeTTS.saved_texts, ["second"])
+        engine._play_file.assert_called_once()
 
     def test_speech_uses_single_worker_with_latest_request_mailbox(self):
         engine = TTSEngine()
